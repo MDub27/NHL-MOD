@@ -61,7 +61,7 @@ def feature_rows(games, xg, snapshots):
                 missing = len(home) + len(away) - len(observed)
                 count = len(home) + len(away)
                 yield {
-                    "id": game["id"], "date": date,
+                    "id": game["id"], "date": date, "start_utc": game["start_utc"],
                     "actual": int(game["hg"] + game["ag"] >= 5),
                     "league": (sum(league_results) + 1) / (len(league_results) + 2),
                     "raw": estimate(game["home"], game["away"], history)["probability_over_4_5"],
@@ -112,7 +112,7 @@ def measure(rows, probabilities):
     return metrics
 
 
-def evaluate(rows, test_start):
+def evaluate(rows, test_start, prices=None, venue=None):
     train = [row for row in rows if row["date"] < test_start]
     holdout = [row for row in rows if row["date"] >= test_start]
     if len(train) < 200 or not holdout or len({row["actual"] for row in train}) < 2:
@@ -145,7 +145,63 @@ def evaluate(rows, test_start):
     else:
         goalie["status"] = "insufficient pregame goalie snapshot coverage"
     report["goalies"] = goalie
+    report["prices"] = (price_returns(holdout, series, prices, venue) if prices
+                        else {"status": "no timestamped combo quotes supplied"})
     return report
+
+
+def price_returns(rows, series, path, venue):
+    """Grade fixed top-two and top-three picks against directly quoted combo prices."""
+    starts = {row["id"]: dt.datetime.fromisoformat(row["start_utc"].replace("Z", "+00:00"))
+              for row in rows}
+    quotes = {}
+    with path.open(newline="") as stream:
+        for quote in csv.DictReader(stream):
+            if quote["venue"] != venue or quote["market"] != "official_final_score_over_4.5":
+                continue
+            ids = tuple(sorted(quote["game_ids"].split("|")))
+            if len(ids) not in (2, 3) or len(set(ids)) != len(ids) or not all(g in starts for g in ids):
+                continue
+            captured = dt.datetime.fromisoformat(quote["snapshot_utc"].replace("Z", "+00:00"))
+            if captured.utcoffset() != dt.timedelta(0):
+                raise ValueError("Price snapshots require UTC timestamps")
+            # Fix execution at 30 minutes before the earliest selected game.
+            deadline = min(starts[g] for g in ids) - dt.timedelta(minutes=30)
+            if not deadline - dt.timedelta(minutes=5) <= captured <= deadline:
+                continue
+            cost, payout = (float(quote[key]) for key in ("cost_including_fees", "net_win_payout"))
+            if not (math.isfinite(cost) and math.isfinite(payout) and 0 < cost < payout):
+                raise ValueError("Invalid all-in cost or net win payout")
+            if ids in quotes and captured == quotes[ids][0] and (cost, payout) != quotes[ids][1:]:
+                raise ValueError("Conflicting quotes for the same venue, legs and time")
+            if ids not in quotes or captured > quotes[ids][0]:
+                quotes[ids] = captured, cost, payout
+
+    results = {}
+    for name, values in series.items():
+        slates = defaultdict(list)
+        for row, probability in zip(rows, values, strict=True):
+            slates[row["date"]].append((probability, row["id"], row["actual"]))
+        model = {}
+        for size in (2, 3):
+            eligible = priced = 0
+            profit = 0.
+            for slate in slates.values():
+                if len(slate) < size:
+                    continue
+                eligible += 1
+                legs = sorted(slate, key=lambda item: (-item[0], item[1]))[:size]
+                ids = tuple(sorted(leg[1] for leg in legs))
+                if ids not in quotes:
+                    continue
+                _, cost, payout = quotes[ids]
+                priced += 1
+                profit += (payout / cost if all(leg[2] for leg in legs) else 0.) - 1.
+            model[f"top_{size}"] = {"eligible_slates": eligible, "priced_slates": priced,
+                                    "flat_unit_roi": profit / priced if priced else None}
+        results[name] = model
+    return {"venue": venue, "quote_window_minutes_before_first_leg": [30, 35],
+            "models": results}
 
 
 def main():
@@ -154,13 +210,18 @@ def main():
     parser.add_argument("--test-start", default=TEST_START, type=date_string)
     parser.add_argument("--goalies-csv", type=Path, help="Columns: game_id,snapshot_utc,away_gsax60,home_gsax60")
     parser.add_argument("--output", type=Path, default=Path("output/totals/backtest.json"))
+    parser.add_argument("--combo-prices-csv", type=Path,
+                        help="Columns: venue,market,game_ids,snapshot_utc,cost_including_fees,net_win_payout")
+    parser.add_argument("--venue", help="Exact venue name used in the combo quotes CSV")
     args = parser.parse_args()
+    if bool(args.combo_prices_csv) != bool(args.venue):
+        parser.error("--combo-prices-csv and --venue must be supplied together")
     client = Client()
     games = [game for year in range(2023, season(args.date) + 1)
              for game in collect_season(client, year, args.date)]
     snapshots = read_goalies(args.goalies_csv) if args.goalies_csv else {}
     rows = list(feature_rows(history_before(games, args.date), load_xg(client), snapshots))
-    report = evaluate(rows, args.test_start)
+    report = evaluate(rows, args.test_start, args.combo_prices_csv, args.venue)
     report["history_cutoff_exclusive"] = args.date
     report["limitations"] = [
         "Historical MoneyPuck xG is a retrospective snapshot.",
